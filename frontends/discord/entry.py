@@ -155,6 +155,14 @@ def _build_bot() -> commands.Bot:
 
     @bot.event
     async def on_message(message: discord.Message) -> None:
+        # Log bot's OWN outgoing messages for /clear batch-delete support.
+        # Every path (channel.send / message.reply / interaction.followup /
+        # interaction.response.send_message) surfaces here as an on_message
+        # event with author == bot.user — one place to hook them all.
+        if bot.user is not None and message.author.id == bot.user.id:
+            msg_store.log(message.channel.id, message.id)
+            return
+
         if message.author.bot:
             return
         if not _authorized(message.author.id):

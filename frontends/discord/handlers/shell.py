@@ -43,6 +43,61 @@ async def _send_output(channel: discord.abc.Messageable, header: str, output: st
     )
 
 
+class _ShellConfirmView(discord.ui.View):
+    """Confirm/Cancel gate when config `shell_confirm=true` is set.
+
+    Discord doesn't have Telegram's InlineKeyboard reply_markup pattern, but
+    a discord.ui.View with two Button children on the ack message gives the
+    same "author-only 2-choice gate" UX. Timed out at 60s.
+    """
+
+    def __init__(
+        self,
+        author_id: int,
+        cmd: str,
+        work_dir: str,
+        background: bool,
+    ) -> None:
+        super().__init__(timeout=60)
+        self.author_id = author_id
+        self.cmd = cmd
+        self.work_dir = work_dir
+        self.background = background
+        self._ack: discord.Message | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                ":no_entry: 요청한 사용자만 확인할 수 있습니다.", ephemeral=True,
+            )
+            return False
+        return True
+
+    @discord.ui.button(label="실행", style=discord.ButtonStyle.success, emoji="\N{WHITE HEAVY CHECK MARK}")
+    async def _confirm(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer()
+        try:
+            if self._ack is not None:
+                await self._ack.delete()
+        except Exception:
+            pass
+        self.stop()
+        if self.background:
+            await _run_background(interaction.channel, self.cmd, self.work_dir)
+        else:
+            await _run_sync(interaction.channel, self.cmd, self.work_dir)
+
+    @discord.ui.button(label="취소", style=discord.ButtonStyle.danger, emoji="\N{CROSS MARK}")
+    async def _cancel(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer()
+        try:
+            if self._ack is not None:
+                await self._ack.edit(content=f":x: 취소됨: `{self.cmd[:120]}`", view=None)
+        except Exception:
+            pass
+        self.stop()
+
+
 async def handle_shell(message: discord.Message) -> None:
     """Entry point invoked from on_message when content starts with '!'."""
     text = (message.content or "")
@@ -58,6 +113,18 @@ async def handle_shell(message: discord.Message) -> None:
         await channel.send(
             "사용법: `!<명령>` — 동기 60s · `!&<명령>` — 백그라운드",
         )
+        return
+
+    if cfg.get("shell_confirm"):
+        # Gate execution behind a confirm/cancel View. Same "safety net" pattern
+        # Telegram had via InlineKeyboard.
+        view = _ShellConfirmView(message.author.id, cmd, work_dir, background)
+        mode = " (백그라운드)" if background else ""
+        ack = await channel.send(
+            f":shield: 셸 실행 확인{mode}:\n```\n{cmd[:1800]}\n```",
+            view=view,
+        )
+        view._ack = ack
         return
 
     if background:

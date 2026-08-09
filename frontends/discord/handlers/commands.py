@@ -464,14 +464,41 @@ def mount_slash_commands(
         else:
             await interaction.followup.send(f":x: 세션 ID를 받지 못했습니다.\n{_cap(result.text or '', 500)}", ephemeral=True)
 
-    @bot.tree.command(name="clear", description="다음 메시지를 새 세션으로 시작하도록 플래그 설정")
+    @bot.tree.command(name="clear", description="봇이 보낸 메시지 일괄 삭제 + 다음 메시지 fresh 세션")
     async def _clear(interaction: discord.Interaction) -> None:
         if not _guard(interaction):
             return await _deny(interaction)
         chat_id = interaction.channel_id
         config_store.set_config(chat_id, "pending_new_session", "true")
-        await interaction.response.send_message(
-            ":broom: 다음 메시지부터 새 세션으로 시작합니다.", ephemeral=True,
+
+        # Discord has no batch-delete for messages older than 14 days AND
+        # no bulk-delete API in DMs at all. Iterate + best-effort per-message
+        # delete (bot can always delete its own outgoing messages).
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        ids = msg_store.pop_all(chat_id)
+        channel = interaction.channel
+        deleted, missing = 0, 0
+        for mid in ids:
+            try:
+                msg = await channel.fetch_message(int(mid))
+                await msg.delete()
+                deleted += 1
+            except discord.NotFound:
+                missing += 1
+            except discord.Forbidden:
+                # DM to a different author or missing manage_messages —
+                # can only delete own messages
+                missing += 1
+            except Exception as exc:
+                logger.debug("clear delete skip mid=%s: %s", mid, exc)
+                missing += 1
+        tail = (
+            f"\n_(추적됐으나 삭제 불가: {missing}개)_" if missing else ""
+        )
+        await interaction.followup.send(
+            f":broom: **{deleted}개** 봇 메시지 삭제됨.{tail}"
+            "\n다음 메시지부터 새 세션으로 시작합니다.",
+            ephemeral=True,
         )
 
     @bot.tree.command(name="cancel", description="실행 중인 작업 취소")
