@@ -1,0 +1,17 @@
+"""Discord scheduler stub — /schedule porting is Phase 3+ work.
+
+Telegram uses PTB JobQueue backed by APScheduler. Discord.py exposes
+`discord.ext.tasks.loop`, which does not support cron directly; the plan
+is to reuse the existing cron parser from frontends.telegram.scheduler
+and schedule via `tasks.loop(seconds=60)` polling next-fire-time.
+"""
+from __future__ import annotations
+
+from pathlib import Path
+
+DATA_FILE = Path.home() / ".cokac-discord" / "data" / "schedules.json"
+
+
+def get_schedules() -> list[dict]:
+    """TODO: mirror telegram/scheduler.get_schedules using DATA_FILE."""
+    return []
