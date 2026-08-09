@@ -146,6 +146,13 @@ def _build_bot() -> commands.Bot:
         except Exception as exc:
             logger.warning("Slash sync failed: %s", exc)
 
+        # Scheduler polling loop
+        try:
+            from .scheduler import start_scheduler
+            start_scheduler(bot)
+        except Exception as exc:
+            logger.warning("scheduler init failed: %s", exc)
+
     @bot.event
     async def on_message(message: discord.Message) -> None:
         if message.author.bot:
@@ -160,8 +167,14 @@ def _build_bot() -> commands.Bot:
 
         msg_store.log(message.channel.id, message.id)
 
-        # Import lazily to keep entry.py cheap on cold start and to make
-        # backend integration a Phase 3 change without touching this file.
+        # Shell prefix routing (!cmd, !&cmd) — but not the double-'!' escape.
+        text = message.content or ""
+        if text.startswith("!") and not text.startswith("!!"):
+            from .handlers.shell import handle_shell
+            await handle_shell(message)
+            return
+
+        # Default: route to Claude Code via message handler.
         from .handlers.message import handle_message
         await handle_message(bot, message)
 

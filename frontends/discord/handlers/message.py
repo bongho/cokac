@@ -198,12 +198,20 @@ async def _stream_claude_to_discord(
 
 async def handle_message(bot: discord.Client, message: discord.Message) -> None:
     """Route an incoming user message to Claude and stream the reply back."""
-    text = (message.content or "").strip()
-    if not text:
-        return
+    from .file import save_attachments  # avoid module-load cycle
 
+    text = (message.content or "").strip()
     channel = message.channel
     chat_id = channel.id  # Discord uses channel.id as the per-conversation key
+
+    # Ingest attachments first — if the message is attachment-only, we still
+    # want to inject the file paths into Claude's context.
+    attachment_paths: list = []
+    if message.attachments:
+        attachment_paths = await save_attachments(message)
+
+    if not text and not attachment_paths:
+        return
 
     if task_manager.is_running(chat_id):
         await channel.send("⚠️ 이미 작업이 실행 중입니다. 완료를 기다려주세요.")
@@ -216,7 +224,13 @@ async def handle_message(bot: discord.Client, message: discord.Message) -> None:
     elif cfg.get("auto_resume"):
         session_id = session_store.get_latest_session_id(chat_id)
 
-    run_cfg = _build_run_cfg(cfg, text, session_id)
+    if attachment_paths:
+        file_lines = "\n".join(f"[첨부파일: {p}]" for p in attachment_paths)
+        prompt = f"{file_lines}\n\n{text}" if text else file_lines
+    else:
+        prompt = text
+
+    run_cfg = _build_run_cfg(cfg, prompt, session_id)
 
     async def _worker() -> None:
         placeholder = await channel.send("⚡ 작업 시작됨")
