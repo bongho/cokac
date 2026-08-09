@@ -7,7 +7,11 @@ import uuid
 from pathlib import Path
 from typing import TypedDict
 
-DATA_FILE = Path.home() / ".cokac" / "data" / "schedules.json"
+from state import data_dir
+
+
+def _data_file() -> Path:
+    return data_dir() / "schedules.json"
 
 
 class ScheduleEntry(TypedDict):
@@ -21,17 +25,19 @@ class ScheduleEntry(TypedDict):
 
 
 def _load() -> list[ScheduleEntry]:
-    if DATA_FILE.exists():
+    p = _data_file()
+    if p.exists():
         try:
-            return json.loads(DATA_FILE.read_text())
+            return json.loads(p.read_text())
         except (json.JSONDecodeError, OSError):
             pass
     return []
 
 
 def _save(data: list[ScheduleEntry]) -> None:
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    p = _data_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def add_schedule(

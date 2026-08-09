@@ -21,6 +21,16 @@ import os
 import sys
 from pathlib import Path
 
+# CRITICAL: set COKAC_STATE_DIR BEFORE importing any store module that
+# reads it lazily (session, config_store, agents_store, workspace_store,
+# msg_store, scheduler). Without this the Discord frontend would clobber
+# the Telegram bot's state files at ~/.cokac/data/.
+STATE_DIR = Path.home() / ".cokac-discord"
+STATE_DIR.mkdir(parents=True, exist_ok=True)
+(STATE_DIR / "data").mkdir(exist_ok=True)
+(STATE_DIR / "uploads").mkdir(exist_ok=True)
+os.environ["COKAC_STATE_DIR"] = str(STATE_DIR)
+
 try:
     from dotenv import load_dotenv
     load_dotenv(Path.home() / ".cokac" / ".env")
@@ -31,11 +41,6 @@ import discord
 from discord.ext import commands
 
 from . import msg_store
-
-STATE_DIR = Path.home() / ".cokac-discord"
-STATE_DIR.mkdir(parents=True, exist_ok=True)
-(STATE_DIR / "data").mkdir(exist_ok=True)
-(STATE_DIR / "uploads").mkdir(exist_ok=True)
 
 
 class _TokenRedactor(logging.Filter):

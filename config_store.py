@@ -4,7 +4,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-DATA_FILE = Path.home() / ".cokac" / "data" / "configs.json"
+from state import data_dir
+
+
+def _data_file() -> Path:
+    return data_dir() / "configs.json"
 
 DEFAULTS: dict[str, object] = {
     "agent_hint": "",          # system prompt prefix
@@ -32,17 +36,19 @@ DEFAULTS: dict[str, object] = {
 
 
 def _load() -> dict[str, dict]:
-    if DATA_FILE.exists():
+    p = _data_file()
+    if p.exists():
         try:
-            return json.loads(DATA_FILE.read_text())
+            return json.loads(p.read_text())
         except (json.JSONDecodeError, OSError):
             pass
     return {}
 
 
 def _save(data: dict) -> None:
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2))
+    p = _data_file()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def get_config(chat_id: int | str) -> dict:

@@ -9,9 +9,13 @@ from __future__ import annotations
 
 from pathlib import Path
 
-DATA_FILE = Path.home() / ".cokac-discord" / "data" / "schedules.json"
+from state import data_dir
+
+
+def _data_file() -> Path:
+    return data_dir() / "schedules.json"
 
 
 def get_schedules() -> list[dict]:
-    """TODO: mirror telegram/scheduler.get_schedules using DATA_FILE."""
+    """TODO: mirror telegram/scheduler.get_schedules using _data_file()."""
     return []
