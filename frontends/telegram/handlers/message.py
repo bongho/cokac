@@ -9,7 +9,7 @@ import task_manager
 from backend_base import RunConfig
 from backend_factory import get_backend
 from config_store import get_config, set_config
-from handlers.file import pop_pending_files
+from .file import pop_pending_files
 from telegram import Bot, Update
 from telegram.constants import ChatAction
 from telegram.ext import ContextTypes

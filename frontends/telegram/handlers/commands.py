@@ -9,19 +9,20 @@ import sys
 import time
 
 import agents_store
-import msg_store
 import claude as _claude
 import config_store
-import scheduler as sched_store
 import session as session_store
 import task_manager
 import workspace_store
 from backend_base import RunConfig
 from backend_factory import get_backend
-from handlers.message import _build_run_cfg
-from scheduler import parse_cron
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+
+from .. import msg_store
+from .. import scheduler as sched_store
+from ..scheduler import parse_cron
+from .message import _build_run_cfg
 
 
 def _persist_result(chat_id: int, result, name: str | None = None) -> None:
