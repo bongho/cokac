@@ -2,18 +2,40 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import subprocess
+import sys
 import time
 
+import agents_store
+import msg_store
+import claude as _claude
 import config_store
 import scheduler as sched_store
 import session as session_store
 import task_manager
+import workspace_store
+from backend_base import RunConfig
 from backend_factory import get_backend
+from handlers.message import _build_run_cfg
 from scheduler import parse_cron
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import ContextTypes
+
+
+def _persist_result(chat_id: int, result, name: str | None = None) -> None:
+    if not result.session_id:
+        return
+    session_store.save_session(chat_id, result.session_id, name)
+    session_store.update_session_stats(
+        chat_id, result.session_id,
+        cost_usd=result.cost_usd,
+        input_tokens=result.input_tokens,
+        output_tokens=result.output_tokens,
+        cache_read_tokens=result.cache_read_tokens,
+        cache_creation_tokens=result.cache_creation_tokens,
+    )
 
 
 # ──────────────────────────────────────────────
@@ -42,6 +64,10 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "`/wd [경로]` — 작업 디렉토리 확인/변경\n"
         "`/config set <키> <값>` — 고급 설정\n"
         "`/config list` — 현재 설정 보기\n"
+        "`/model [이름|off]` — 모델 선택 (sonnet/opus/haiku)\n"
+        "`/effort [low|medium|high|max|off]` — 추론 깊이\n"
+        "`/budget [금액|off]` — 요청당 예산 상한 (USD)\n"
+        "`/remote <설명>` — Claude.ai 웹 세션 생성\n"
         "`/silent [on|off]` — 툴 상태 메시지 숨기기\n"
         "`/debug [on|off]` — 디버그 모드 (타이밍/비용)\n"
         "`/envvars` — 환경변수 + 설정 현황\n"
@@ -77,19 +103,14 @@ async def cmd_new(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     name = " ".join(context.args) if context.args else ""
     cfg = config_store.get_config(chat_id)
-    system_prompt = cfg["agent_hint"] or None
-    work_dir = cfg["work_dir"] or None
 
     msg = await update.message.reply_text("⏳ 새 세션 시작 중...")
     result = await get_backend(chat_id).run(
         chat_id,
-        "새 세션을 시작합니다. 준비 완료 메시지를 한 줄로 보내주세요.",
-        session_id=None,
-        system_prompt=system_prompt,
-        work_dir=work_dir,
+        _build_run_cfg(cfg, "새 세션을 시작합니다. 준비 완료 메시지를 한 줄로 보내주세요."),
     )
     if result.session_id:
-        session_store.save_session(chat_id, result.session_id, name)
+        _persist_result(chat_id, result, name)
         await msg.edit_text(
             f"✅ 새 세션 생성됨\n"
             f"ID: `{result.session_id[:12]}...`\n"
@@ -241,17 +262,19 @@ async def _scheduled_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     session_id = data.get("session_id") or session_store.get_latest_session_id(chat_id)
 
     await context.bot.send_message(chat_id, f"⏰ 스케줄 실행: _{prompt[:50]}_", parse_mode="Markdown")
-    result = await get_backend(chat_id).run(chat_id, prompt, session_id, None, None)
-    if result.session_id:
-        session_store.save_session(chat_id, result.session_id)
-        session_store.update_session_stats(
-            chat_id, result.session_id,
-            cost_usd=result.cost_usd,
-            input_tokens=result.input_tokens,
-            output_tokens=result.output_tokens,
-            cache_read_tokens=result.cache_read_tokens,
-            cache_creation_tokens=result.cache_creation_tokens,
-        )
+    cfg = config_store.get_config(chat_id)
+    result = await get_backend(chat_id).run(
+        chat_id,
+        RunConfig(
+            prompt=prompt,
+            session_id=session_id,
+            model=cfg.get("claude_model") or None,
+            effort=cfg.get("effort") or None,
+            max_budget_usd=float(cfg["max_budget_usd"]) if cfg.get("max_budget_usd") else None,
+            bare=bool(cfg.get("bare", False)),
+        ),
+    )
+    _persist_result(chat_id, result)
     text = result.text or "(응답 없음)"
     await context.bot.send_message(chat_id, text[:4000])
 
@@ -280,9 +303,11 @@ async def cmd_delegate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
 
     msg = await update.message.reply_text(f"🔀 `{target_name}` 세션에 위임 중...", parse_mode="Markdown")
-    result = await get_backend(chat_id).run(chat_id, task, target["id"], None, None)
-    if result.session_id:
-        session_store.save_session(chat_id, result.session_id, target_name)
+    result = await get_backend(chat_id).run(
+        chat_id,
+        RunConfig(prompt=task, session_id=target["id"]),
+    )
+    _persist_result(chat_id, result, target_name)
     await msg.edit_text(result.text[:4000] or "(응답 없음)")
 
 
@@ -321,7 +346,6 @@ async def cmd_config(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # /usage
 # ──────────────────────────────────────────────
 async def cmd_usage(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import os
     chat_id = update.effective_chat.id
     cfg = config_store.get_config(chat_id)
 
@@ -454,7 +478,6 @@ _WD_BOOKMARKS: list[tuple[str, str]] = [
 
 
 async def cmd_wd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import os
     chat_id = update.effective_chat.id
     cfg = config_store.get_config(chat_id)
 
@@ -480,7 +503,6 @@ async def cmd_wd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _set_wd(update_or_query, chat_id: int, path: str) -> None:
-    import os
     expanded = os.path.realpath(os.path.expanduser(os.path.expandvars(path)))
     if not os.path.isdir(expanded):
         text = f"❌ 존재하지 않는 디렉토리: `{expanded}`"
@@ -503,7 +525,6 @@ async def _set_wd(update_or_query, chat_id: int, path: str) -> None:
 # /clear — 메시지 일괄 삭제 + 새 세션 준비
 # ──────────────────────────────────────────────
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import msg_store
 
     chat_id = update.effective_chat.id
     config_store.set_config(chat_id, "pending_new_session", "true")
@@ -581,8 +602,7 @@ async def callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     elif data.startswith("session_del:"):
         session_id = data.split(":", 1)[1]
         if session_store.delete_session(chat_id, session_id):
-            await query.answer(f"세션 {session_id[:8]} 삭제됨.")
-            # 목록 갱신
+            # 목록 갱신 (572줄에서 이미 query.answer() 호출됨 — 중복 호출 금지)
             sessions = session_store.get_sessions(chat_id)
             if not sessions:
                 await query.edit_message_text("세션이 없습니다. `/new`로 시작하세요.", parse_mode="Markdown")
@@ -621,14 +641,12 @@ async def callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     elif data.startswith("shell_exec:"):
         from handlers.shell import _execute_shell
-        import os
         cmd = data.split(":", 1)[1]
         cfg = config_store.get_config(chat_id)
         work_dir = cfg.get("work_dir") or os.path.expanduser("~")
         # callback_query에서는 update.message가 없으므로 query.message 활용
         await query.edit_message_text(f"⏳ 실행 중: `{cmd[:60]}`", parse_mode="Markdown")
 
-        import asyncio
         from telegram import Update as TgUpdate
         # 임시 update-like 객체 없이 직접 실행
         try:
@@ -664,8 +682,6 @@ async def callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 # /reload — git pull + 재시작
 # ──────────────────────────────────────────────
 async def cmd_reload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import os
-    import subprocess
     from pathlib import Path
 
     repo_dir = str(Path.home() / ".cokac")
@@ -696,8 +712,6 @@ async def cmd_reload(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 # /version — About & 버전 정보
 # ──────────────────────────────────────────────
 async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import os
-    import subprocess
     from pathlib import Path
 
     repo_dir = str(Path.home() / ".cokac")
@@ -723,7 +737,6 @@ async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         commit = branch = remote = "(조회 실패)"
         dirty = ""
 
-    import sys
     py_ver = sys.version.split()[0]
 
     claude_bin = os.environ.get("CLAUDE_BIN") or str(Path.home() / ".local/bin/claude")
@@ -751,145 +764,146 @@ async def cmd_version(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # ──────────────────────────────────────────────
 # /agent — named agent 관리
 # ──────────────────────────────────────────────
+def _agent_name(args: list[str], pos: int) -> str:
+    return args[pos].lstrip("@")
+
+
+async def _cmd_agent_list(update: Update, chat_id: int) -> None:
+    agents = agents_store.list_agents(chat_id)
+    if not agents:
+        await update.message.reply_text(
+            "등록된 에이전트가 없습니다.\n\n"
+            "생성: `/agent create <이름> <시스템 프롬프트>`\n"
+            "예: `/agent create research 웹 검색과 문서 분석 전문 에이전트`",
+            parse_mode="Markdown",
+        )
+        return
+    lines = []
+    for a in agents:
+        tools = a["allowed_tools"] or "전체"
+        indicator = "🟢" if a["session_id"] else "⚪"
+        lines.append(
+            f"{indicator} *@{a['name']}*\n"
+            f"  _{a['system_prompt'][:80]}_\n"
+            f"  🔧 `{tools}`"
+        )
+    await update.message.reply_text(
+        "🤖 *등록된 에이전트*\n\n" + "\n\n".join(lines) +
+        "\n\n🟢=세션 있음  ⚪=새 세션",
+        parse_mode="Markdown",
+    )
+
+
+async def _cmd_agent_create(update: Update, chat_id: int, args: list[str]) -> None:
+    if len(args) < 3:
+        await update.message.reply_text(
+            "사용법: `/agent create <이름> <시스템 프롬프트>`\n"
+            "예: `/agent create research 정보 수집 전문. 웹 검색·문서 분석에 집중.`",
+            parse_mode="Markdown",
+        )
+        return
+    name = _agent_name(args, 1)
+    if not all(c.isalnum() or c == "_" for c in name):
+        await update.message.reply_text("❌ 이름은 영문/숫자/언더스코어만 사용 가능합니다.")
+        return
+    prompt = " ".join(args[2:])
+    agents_store.create_agent(chat_id, name, prompt)
+    await update.message.reply_text(
+        f"✅ 에이전트 *@{name}* 생성됨\n\n"
+        f"📋 _{prompt[:120]}_\n\n"
+        f"사용: `@{name} <메시지>`\n"
+        f"툴 설정: `/agent tools {name} Read,Grep,WebSearch`",
+        parse_mode="Markdown",
+    )
+
+
+async def _cmd_agent_del(update: Update, chat_id: int, args: list[str]) -> None:
+    if len(args) < 2:
+        await update.message.reply_text("사용법: `/agent del <이름>`", parse_mode="Markdown")
+        return
+    name = _agent_name(args, 1)
+    if agents_store.delete_agent(chat_id, name):
+        await update.message.reply_text(f"✅ *@{name}* 삭제됨.", parse_mode="Markdown")
+    else:
+        await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
+
+
+async def _cmd_agent_show(update: Update, chat_id: int, args: list[str]) -> None:
+    if len(args) < 2:
+        await update.message.reply_text("사용법: `/agent show <이름>`", parse_mode="Markdown")
+        return
+    name = _agent_name(args, 1)
+    agent = agents_store.get_agent(chat_id, name)
+    if not agent:
+        await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
+        return
+    tools = agent["allowed_tools"] or "(전체 허용)"
+    sess = agent["session_id"][:12] + "..." if agent["session_id"] else "(없음 — 다음 호출 시 새 세션)"
+    dt = time.strftime("%Y-%m-%d %H:%M", time.localtime(agent["created_at"]))
+    await update.message.reply_text(
+        f"🤖 *@{agent['name']}*\n\n"
+        f"*시스템 프롬프트:*\n_{agent['system_prompt']}_\n\n"
+        f"*허용 툴:* `{tools}`\n"
+        f"*현재 세션:* `{sess}`\n"
+        f"*생성:* {dt}",
+        parse_mode="Markdown",
+    )
+
+
+async def _cmd_agent_tools(update: Update, chat_id: int, args: list[str]) -> None:
+    if len(args) < 3:
+        await update.message.reply_text(
+            "사용법: `/agent tools <이름> <툴목록|all>`\n"
+            "예: `/agent tools research Read,Grep,WebSearch`",
+            parse_mode="Markdown",
+        )
+        return
+    name = _agent_name(args, 1)
+    if not agents_store.get_agent(chat_id, name):
+        await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
+        return
+    tools_raw = args[2]
+    if tools_raw.lower() == "all":
+        agents_store.update_agent_tools(chat_id, name, "")
+        await update.message.reply_text(f"✅ *@{name}* 툴 제한 해제 (전체 허용).", parse_mode="Markdown")
+    else:
+        agents_store.update_agent_tools(chat_id, name, tools_raw)
+        await update.message.reply_text(f"✅ *@{name}* 허용 툴: `{tools_raw}`", parse_mode="Markdown")
+
+
+async def _cmd_agent_session(update: Update, chat_id: int, args: list[str]) -> None:
+    if len(args) < 3 or args[2] != "clear":
+        await update.message.reply_text("사용법: `/agent session <이름> clear`", parse_mode="Markdown")
+        return
+    name = _agent_name(args, 1)
+    if agents_store.reset_agent_session(chat_id, name):
+        await update.message.reply_text(
+            f"✅ *@{name}* 세션 초기화됨.\n다음 `@{name}` 호출 시 새 세션으로 시작합니다.",
+            parse_mode="Markdown",
+        )
+    else:
+        await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
+
+
 async def cmd_agent(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import agents_store
     chat_id = update.effective_chat.id
     args = context.args or []
-
-    sub = args[0] if args else "list"
-
-    # ── list ──
-    if sub == "list":
-        agents = agents_store.list_agents(chat_id)
-        if not agents:
+    sub = args[0].lower() if args else "list"
+    match sub:
+        case "list":    await _cmd_agent_list(update, chat_id)
+        case "create":  await _cmd_agent_create(update, chat_id, args)
+        case "del":     await _cmd_agent_del(update, chat_id, args)
+        case "show":    await _cmd_agent_show(update, chat_id, args)
+        case "tools":   await _cmd_agent_tools(update, chat_id, args)
+        case "session": await _cmd_agent_session(update, chat_id, args)
+        case _:
             await update.message.reply_text(
-                "등록된 에이전트가 없습니다.\n\n"
-                "생성: `/agent create <이름> <시스템 프롬프트>`\n"
-                "예: `/agent create research 웹 검색과 문서 분석 전문 에이전트`",
-                parse_mode="Markdown",
+                "사용법: `/agent create|del|show|tools|session|list`", parse_mode="Markdown"
             )
-            return
-        lines = []
-        for a in agents:
-            tools = a["allowed_tools"] or "전체"
-            indicator = "🟢" if a["session_id"] else "⚪"
-            lines.append(
-                f"{indicator} *@{a['name']}*\n"
-                f"  _{a['system_prompt'][:80]}_\n"
-                f"  🔧 `{tools}`"
-            )
-        await update.message.reply_text(
-            "🤖 *등록된 에이전트*\n\n" + "\n\n".join(lines) +
-            "\n\n🟢=세션 있음  ⚪=새 세션",
-            parse_mode="Markdown",
-        )
-        return
-
-    # ── create ──
-    if sub == "create":
-        if len(args) < 3:
-            await update.message.reply_text(
-                "사용법: `/agent create <이름> <시스템 프롬프트>`\n"
-                "예: `/agent create research 정보 수집 전문. 웹 검색·문서 분석에 집중.`",
-                parse_mode="Markdown",
-            )
-            return
-        name = args[1].lstrip("@")
-        if not all(c.isalnum() or c == "_" for c in name):
-            await update.message.reply_text("❌ 이름은 영문/숫자/언더스코어만 사용 가능합니다.")
-            return
-        prompt = " ".join(args[2:])
-        agents_store.create_agent(chat_id, name, prompt)
-        await update.message.reply_text(
-            f"✅ 에이전트 *@{name}* 생성됨\n\n"
-            f"📋 _{prompt[:120]}_\n\n"
-            f"사용: `@{name} <메시지>`\n"
-            f"툴 설정: `/agent tools {name} Read,Grep,WebSearch`",
-            parse_mode="Markdown",
-        )
-        return
-
-    # ── del ──
-    if sub == "del":
-        if len(args) < 2:
-            await update.message.reply_text("사용법: `/agent del <이름>`", parse_mode="Markdown")
-            return
-        name = args[1].lstrip("@")
-        if agents_store.delete_agent(chat_id, name):
-            await update.message.reply_text(f"✅ *@{name}* 삭제됨.", parse_mode="Markdown")
-        else:
-            await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
-        return
-
-    # ── show ──
-    if sub == "show":
-        if len(args) < 2:
-            await update.message.reply_text("사용법: `/agent show <이름>`", parse_mode="Markdown")
-            return
-        name = args[1].lstrip("@")
-        agent = agents_store.get_agent(chat_id, name)
-        if not agent:
-            await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
-            return
-        tools = agent["allowed_tools"] or "(전체 허용)"
-        sess = agent["session_id"][:12] + "..." if agent["session_id"] else "(없음 — 다음 호출 시 새 세션)"
-        import time as _time
-        dt = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(agent["created_at"]))
-        await update.message.reply_text(
-            f"🤖 *@{agent['name']}*\n\n"
-            f"*시스템 프롬프트:*\n_{agent['system_prompt']}_\n\n"
-            f"*허용 툴:* `{tools}`\n"
-            f"*현재 세션:* `{sess}`\n"
-            f"*생성:* {dt}",
-            parse_mode="Markdown",
-        )
-        return
-
-    # ── tools ──
-    if sub == "tools":
-        if len(args) < 3:
-            await update.message.reply_text(
-                "사용법: `/agent tools <이름> <툴목록|all>`\n"
-                "예: `/agent tools research Read,Grep,WebSearch`",
-                parse_mode="Markdown",
-            )
-            return
-        name = args[1].lstrip("@")
-        if not agents_store.get_agent(chat_id, name):
-            await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
-            return
-        tools_raw = args[2]
-        if tools_raw.lower() == "all":
-            agents_store.update_agent_tools(chat_id, name, "")
-            await update.message.reply_text(f"✅ *@{name}* 툴 제한 해제 (전체 허용).", parse_mode="Markdown")
-        else:
-            agents_store.update_agent_tools(chat_id, name, tools_raw)
-            await update.message.reply_text(f"✅ *@{name}* 허용 툴: `{tools_raw}`", parse_mode="Markdown")
-        return
-
-    # ── session clear ──
-    if sub == "session":
-        if len(args) < 3 or args[2] != "clear":
-            await update.message.reply_text("사용법: `/agent session <이름> clear`", parse_mode="Markdown")
-            return
-        name = args[1].lstrip("@")
-        if agents_store.reset_agent_session(chat_id, name):
-            await update.message.reply_text(
-                f"✅ *@{name}* 세션 초기화됨.\n다음 `@{name}` 호출 시 새 세션으로 시작합니다.",
-                parse_mode="Markdown",
-            )
-        else:
-            await update.message.reply_text(f"❌ `@{name}` 에이전트를 찾을 수 없습니다.", parse_mode="Markdown")
-        return
-
-    await update.message.reply_text(
-        "사용법: `/agent create|del|show|tools|session|list`", parse_mode="Markdown"
-    )
 
 
 async def _do_exit() -> None:
     await asyncio.sleep(0.8)  # 마지막 메시지 전송 대기
-    import os
     os._exit(0)
 
 
@@ -911,15 +925,12 @@ async def cmd_fork(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     msg = await update.message.reply_text("🌿 세션 분기 중...")
     result = await get_backend(chat_id).run(
         chat_id,
-        "세션이 분기됩니다. 준비 완료를 한 줄로 알려주세요.",
-        session_id=session_id,
-        system_prompt=cfg["agent_hint"] or None,
-        work_dir=cfg["work_dir"] or None,
-        fork=True,
+        _build_run_cfg(cfg, "세션이 분기됩니다. 준비 완료를 한 줄로 알려주세요.",
+                       session_id=session_id, fork=True),
     )
     if result.session_id and result.session_id != session_id:
         fork_name = name or f"fork-{result.session_id[:6]}"
-        session_store.save_session(chat_id, result.session_id, fork_name)
+        _persist_result(chat_id, result, fork_name)
         session_store.set_active_session(chat_id, result.session_id)
         await msg.edit_text(
             f"🌿 *세션 분기 완료*\n"
@@ -1026,7 +1037,6 @@ _MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024  # 50MB (Telegram 제한)
 
 
 async def cmd_download(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import os
     chat_id = update.effective_chat.id
 
     if not context.args:
@@ -1136,7 +1146,6 @@ async def cmd_debug(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 # /envvars — 환경변수 + 설정 스냅샷
 # ──────────────────────────────────────────────
 async def cmd_envvars(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import os
     chat_id = update.effective_chat.id
     cfg = config_store.get_config(chat_id)
 
@@ -1167,7 +1176,6 @@ async def cmd_envvars(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 # /ws create|switch|list|del — 워크스페이스 관리
 # ──────────────────────────────────────────────
 async def cmd_ws(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    import workspace_store
     chat_id = update.effective_chat.id
     args = context.args or []
 
@@ -1213,7 +1221,6 @@ async def cmd_ws(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                 parse_mode="Markdown",
             )
             return
-        import os
         name = args[1]
         raw_path = args[2]
         hint = " ".join(args[3:]) if len(args) > 3 else ""
@@ -1248,8 +1255,7 @@ async def cmd_ws(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await update.message.reply_text("사용법: `/ws del <이름>`", parse_mode="Markdown")
             return
         name = args[1]
-        import workspace_store as _ws
-        if _ws.delete_workspace(chat_id, name):
+        if workspace_store.delete_workspace(chat_id, name):
             await update.message.reply_text(f"✅ 워크스페이스 *{name}* 삭제됨.", parse_mode="Markdown")
         else:
             await update.message.reply_text(f"❌ `{name}` 워크스페이스를 찾을 수 없습니다.", parse_mode="Markdown")
@@ -1259,7 +1265,6 @@ async def cmd_ws(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _ws_switch(update_or_query, chat_id: int, name: str) -> None:
-    import workspace_store
     w = workspace_store.get_workspace(chat_id, name)
     if not w:
         text = f"❌ `{name}` 워크스페이스를 찾을 수 없습니다."
@@ -1280,3 +1285,121 @@ async def _ws_switch(update_or_query, chat_id: int, name: str) -> None:
         await update_or_query.message.reply_text(text, parse_mode="Markdown")
     else:
         await update_or_query.edit_message_text(text, parse_mode="Markdown")
+
+
+# ──────────────────────────────────────────────
+# /model [이름|off]
+# ──────────────────────────────────────────────
+async def cmd_model(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if not args:
+        cfg = config_store.get_config(chat_id)
+        current = cfg.get("claude_model") or "(CLI 기본값)"
+        await update.message.reply_text(
+            f"🤖 현재 모델: `{current}`\n\n"
+            "변경: `/model sonnet` `/model opus` `/model haiku`\n"
+            "초기화: `/model off`",
+            parse_mode="Markdown",
+        )
+        return
+    val = args[0].lower()
+    if val == "off":
+        config_store.set_config(chat_id, "claude_model", "")
+        await update.message.reply_text("✅ 모델 초기화됨 (CLI 기본값 사용).")
+        return
+    config_store.set_config(chat_id, "claude_model", val)
+    await update.message.reply_text(f"✅ 모델: `{val}`", parse_mode="Markdown")
+
+
+# ──────────────────────────────────────────────
+# /effort [low|medium|high|max|off]
+# ──────────────────────────────────────────────
+async def cmd_effort(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    valid = ("low", "medium", "high", "max")
+    if not args:
+        cfg = config_store.get_config(chat_id)
+        current = cfg.get("effort") or "(기본값)"
+        await update.message.reply_text(
+            f"⚡ 현재 effort: *{current}*\n\n"
+            "변경: `/effort low|medium|high|max`\n"
+            "초기화: `/effort off`\n\n"
+            "• `low` — 빠른 응답, 낮은 추론 깊이\n"
+            "• `medium` — 기본\n"
+            "• `high` — 심층 분석\n"
+            "• `max` — 최고 품질 (느림, 고비용)",
+            parse_mode="Markdown",
+        )
+        return
+    val = args[0].lower()
+    if val == "off":
+        config_store.set_config(chat_id, "effort", "")
+        await update.message.reply_text("✅ effort 초기화됨 (CLI 기본값 사용).")
+        return
+    if val not in valid:
+        await update.message.reply_text(
+            f"❌ 유효한 값: `{', '.join(valid)}`\n초기화: `/effort off`",
+            parse_mode="Markdown",
+        )
+        return
+    config_store.set_config(chat_id, "effort", val)
+    await update.message.reply_text(f"⚡ effort = *{val}* 설정됨.", parse_mode="Markdown")
+
+
+# ──────────────────────────────────────────────
+# /budget [금액|off]
+# ──────────────────────────────────────────────
+async def cmd_budget(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    args = context.args or []
+    if not args:
+        cfg = config_store.get_config(chat_id)
+        raw = cfg.get("max_budget_usd") or 0.0
+        status = f"${float(raw):.2f}" if raw else "(제한 없음)"
+        await update.message.reply_text(
+            f"💰 현재 예산 상한: *{status}*\n\n"
+            "변경: `/budget 0.50` (요청당 최대 $0.50)\n"
+            "해제: `/budget off`",
+            parse_mode="Markdown",
+        )
+        return
+    val = args[0].lower()
+    if val == "off":
+        config_store.set_config(chat_id, "max_budget_usd", "0")
+        await update.message.reply_text("✅ 예산 제한 해제됨.")
+        return
+    try:
+        amount = float(val)
+        if amount <= 0:
+            raise ValueError
+    except ValueError:
+        await update.message.reply_text(
+            "❌ 양수 금액을 입력하세요. 예: `/budget 0.50`", parse_mode="Markdown"
+        )
+        return
+    config_store.set_config(chat_id, "max_budget_usd", str(amount))
+    await update.message.reply_text(f"💰 예산 상한: `${amount:.2f}` 설정됨.", parse_mode="Markdown")
+
+
+# ──────────────────────────────────────────────
+# /remote <설명>  — Claude.ai 원격 세션 생성
+# ──────────────────────────────────────────────
+async def cmd_remote(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    description = " ".join(context.args) if context.args else "Claude Code remote session"
+    msg = await update.message.reply_text("🌐 원격 세션 생성 중...")
+    try:
+        url = await _claude.create_remote_session(description)
+        if url:
+            await msg.edit_text(
+                f"🌐 *원격 세션 생성됨*\n\n"
+                f"`{description}`\n\n"
+                f"{url}\n\n"
+                "Claude.ai 웹에서 이어받아 작업할 수 있습니다.",
+                parse_mode="Markdown",
+            )
+        else:
+            await msg.edit_text("❌ URL을 받지 못했습니다.")
+    except Exception as e:
+        await msg.edit_text(f"❌ 오류: {e}")

@@ -57,18 +57,22 @@ from handlers.commands import (
     callback_query,
     cmd_agent,
     cmd_allowedtools,
+    cmd_budget,
     cmd_cancel,
     cmd_clear,
     cmd_config,
     cmd_debug,
     cmd_delegate,
     cmd_download,
+    cmd_effort,
     cmd_envvars,
     cmd_fork,
     cmd_instruction,
+    cmd_model,
     cmd_new,
     cmd_procs,
     cmd_reload,
+    cmd_remote,
     cmd_resume,
     cmd_schedule,
     cmd_sessions,
@@ -236,6 +240,10 @@ def main() -> None:
     app.add_handler(CommandHandler("debug", _wrap_auth(cmd_debug)))
     app.add_handler(CommandHandler("envvars", _wrap_auth(cmd_envvars)))
     app.add_handler(CommandHandler("ws", _wrap_auth(cmd_ws)))
+    app.add_handler(CommandHandler("model", _wrap_auth(cmd_model)))
+    app.add_handler(CommandHandler("effort", _wrap_auth(cmd_effort)))
+    app.add_handler(CommandHandler("budget", _wrap_auth(cmd_budget)))
+    app.add_handler(CommandHandler("remote", _wrap_auth(cmd_remote)))
 
     # Log all incoming message IDs for /clear (runs before other handlers)
     app.add_handler(MessageHandler(filters.ALL, _log_incoming), group=-1)
@@ -266,6 +274,21 @@ def main() -> None:
         filters.TEXT & ~filters.COMMAND,
         _wrap_auth(handle_message),
     ))
+
+    # 에러 핸들러 — 처리되지 않은 예외를 사용자에게 알림
+    async def _error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+        logger.error("Unhandled exception", exc_info=context.error)
+        if not isinstance(update, Update):
+            return
+        chat_id = update.effective_chat.id if update.effective_chat else None
+        if chat_id is None:
+            return
+        try:
+            await context.bot.send_message(chat_id, f"❌ 오류가 발생했습니다: {context.error}")
+        except Exception:
+            pass
+
+    app.add_error_handler(_error_handler)
 
     # 스케줄 복원
     _restore_schedules(app)

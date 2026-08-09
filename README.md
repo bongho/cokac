@@ -53,6 +53,14 @@ bash ~/.cokac/install.sh
 | `/new [이름]` | 새 Claude Code 세션 시작 |
 | `/sessions` | 세션 목록 보기 (버튼으로 전환 가능) |
 | `/resume [id]` | 특정 세션 활성화 |
+| `/clear` | 세션 초기화 + 대화 메시지 전체 삭제 |
+| `/ws create <이름> [디렉토리]` | 워크스페이스 생성 |
+| `/ws switch <이름>` | 워크스페이스 전환 |
+| `/ws list` | 워크스페이스 목록 보기 |
+| `/ws del <이름>` | 워크스페이스 삭제 |
+| `/silent [on\|off]` | 스트리밍 출력 on/off (현재 상태 토글) |
+| `/debug [on\|off]` | 디버그 모드 on/off |
+| `/envvars` | 현재 환경 변수 목록 출력 |
 | `/schedule add <분> <시> <일> <월> <요일> <프롬프트>` | 스케줄 추가 |
 | `/schedules` | 스케줄 목록 보기 |
 | `/delegate <세션이름> <작업>` | 특정 세션에 작업 위임 |
@@ -87,13 +95,15 @@ cd ~/.cokac && source .venv/bin/activate && python bot.py
 
 ```
 ~/.cokac/
-├── bot.py                    # 진입점 — 핸들러 등록, 스케줄 복원
+├── bot.py                    # 진입점 — 핸들러 등록, _TrackedBot, 스케줄 복원
 ├── claude.py                 # Claude Code CLI 서브프로세스 래퍼 (스트리밍)
 ├── session.py                # 세션 영속성 (chat_id → sessions)
 ├── config_store.py           # 채팅별 설정 저장
 ├── scheduler.py              # 스케줄 영속성 + cron 파서
+├── msg_store.py              # 메시지 ID 추적 (/clear 삭제용)
+├── workspace_store.py        # 워크스페이스 프리셋 저장소
 ├── handlers/
-│   ├── commands.py           # /new, /sessions, /resume, /schedule, /delegate, /config
+│   ├── commands.py           # /new, /sessions, /resume, /clear, /ws, /silent, /debug, /envvars, /schedule, /delegate, /config
 │   ├── message.py            # 일반 메시지 → Claude 스트리밍
 │   ├── file.py               # 파일/사진 업로드 처리
 │   └── shell.py              # !명령 셸 실행

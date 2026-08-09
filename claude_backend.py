@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 
 import claude as _claude
-from backend_base import BackendResult
+from backend_base import BackendResult, RunConfig
 
 
 class ClaudeCodeBackend:
@@ -13,29 +13,17 @@ class ClaudeCodeBackend:
     async def stream(
         self,
         chat_id: int,
-        prompt: str,
-        session_id: str | None,
-        system_prompt: str | None,
-        work_dir: str | None,
-        allowed_tools: list[str] | None = None,
-        fork: bool = False,
+        run_cfg: RunConfig,
     ) -> AsyncGenerator[tuple[str, str | None, dict | None], None]:
-        async for delta, sid, usage in _claude.stream_response(
-            prompt, session_id, system_prompt, work_dir, allowed_tools, fork
-        ):
+        async for delta, sid, usage in _claude.stream_response(run_cfg):
             yield delta, sid, usage
 
     async def run(
         self,
         chat_id: int,
-        prompt: str,
-        session_id: str | None,
-        system_prompt: str | None,
-        work_dir: str | None,
-        allowed_tools: list[str] | None = None,
-        fork: bool = False,
+        run_cfg: RunConfig,
     ) -> BackendResult:
-        r = await _claude.run(prompt, session_id, system_prompt, work_dir, allowed_tools, fork)
+        r = await _claude.run(run_cfg)
         return BackendResult(
             text=r.text,
             session_id=r.session_id,

@@ -22,6 +22,12 @@ DEFAULTS: dict[str, object] = {
     "file_threshold": 3000,    # auto-send as .md file if response > N chars (0 = off)
     "edit_interval": 1.5,      # streaming edit interval in seconds
     "pending_new_session": False,  # one-shot flag: force fresh session on next message
+    "claude_model": "",           # --model (빈값 = CLI 기본값)
+    "effort": "",                 # --effort low|medium|high|max (빈값 = CLI 기본값)
+    "max_turns": 0,               # --max-turns N (0 = 제한 없음)
+    "max_budget_usd": 0.0,        # --max-budget-usd (0.0 = 제한 없음)
+    "append_system_prompt": "",   # --append-system-prompt
+    "bare": False,                # --bare: 훅/플러그인 생략으로 응답속도 향상 (True = 훅 비활성화)
 }
 
 

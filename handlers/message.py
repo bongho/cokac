@@ -6,8 +6,9 @@ import time
 
 import session as session_store
 import task_manager
+from backend_base import RunConfig
 from backend_factory import get_backend
-from config_store import get_config
+from config_store import get_config, set_config
 from handlers.file import pop_pending_files
 from telegram import Bot, Update
 from telegram.constants import ChatAction
@@ -38,6 +39,28 @@ def _split_long(text: str) -> list[str]:
         parts.append(text[:MAX_MSG_LEN])
         text = text[MAX_MSG_LEN:]
     return parts
+
+
+def _build_run_cfg(cfg: dict, prompt: str, session_id: str | None = None, **overrides) -> RunConfig:
+    """config dict에서 RunConfig 빌드. overrides로 특정 값 덮어쓰기 가능."""
+    allowed_tools: list[str] | None = (
+        [t.strip() for t in cfg["allowed_tools"].split(",") if t.strip()]
+        if cfg.get("allowed_tools") else None
+    )
+    return RunConfig(
+        prompt=prompt,
+        session_id=session_id,
+        system_prompt=overrides.get("system_prompt", cfg.get("agent_hint") or None),
+        work_dir=overrides.get("work_dir", cfg.get("work_dir") or None),
+        allowed_tools=overrides.get("allowed_tools", allowed_tools),
+        fork=overrides.get("fork", False),
+        model=cfg.get("claude_model") or None,
+        effort=cfg.get("effort") or None,
+        max_turns=int(cfg["max_turns"]) if cfg.get("max_turns") else None,
+        max_budget_usd=float(cfg["max_budget_usd"]) if cfg.get("max_budget_usd") else None,
+        append_system_prompt=cfg.get("append_system_prompt") or None,
+        bare=bool(cfg.get("bare", False)),
+    )
 
 
 async def _keep_typing(chat_id: int, bot: Bot, stop: asyncio.Event) -> None:
@@ -84,16 +107,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     session_id: str | None = None
     if cfg.get("pending_new_session"):
-        config_store.set_config(chat_id, "pending_new_session", "false")
+        set_config(chat_id, "pending_new_session", "false")
     elif cfg["auto_resume"]:
         session_id = session_store.get_latest_session_id(chat_id)
 
-    system_prompt: str | None = cfg["agent_hint"] or None
-    work_dir: str | None = cfg["work_dir"] or None
-    allowed_tools: list[str] | None = (
-        [t.strip() for t in cfg["allowed_tools"].split(",") if t.strip()]
-        if cfg.get("allowed_tools") else None
-    )
+    run_cfg = _build_run_cfg(cfg, prompt, session_id)
 
     status_msg = await update.message.reply_text("⚡ 작업 시작됨")
 
@@ -102,11 +120,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         _background_claude(
             bot=context.bot,
             chat_id=chat_id,
-            prompt=prompt,
-            session_id=session_id,
-            system_prompt=system_prompt,
-            work_dir=work_dir,
-            allowed_tools=allowed_tools,
+            run_cfg=run_cfg,
             status_msg=status_msg,
         ),
     )
@@ -118,11 +132,7 @@ async def _background_claude(
     *,
     bot: Bot,
     chat_id: int,
-    prompt: str,
-    session_id: str | None,
-    system_prompt: str | None,
-    work_dir: str | None,
-    allowed_tools: list[str] | None = None,
+    run_cfg: RunConfig,
     status_msg,
     agent_name: str | None = None,
 ) -> None:
@@ -145,12 +155,10 @@ async def _background_claude(
     first_token = True
     new_session_id: str | None = None
     final_usage: dict = {}
-    tool_timings: list[tuple[str, float]] = []  # (tool_name, elapsed_at)
+    tool_timings: list[tuple[str, float]] = []
 
     try:
-        async for delta, result_sid, usage in backend.stream(
-            chat_id, prompt, session_id, system_prompt, work_dir, allowed_tools
-        ):
+        async for delta, result_sid, usage in backend.stream(chat_id, run_cfg):
             if result_sid:
                 new_session_id = result_sid
                 final_usage = usage or {}
@@ -180,13 +188,14 @@ async def _background_claude(
                 heartbeat_task.cancel()
                 if not silent:
                     try:
-                        await status_msg.edit_text("💭 생성 중...")
+                        elapsed = int(time.monotonic() - start_time)
+                        await status_msg.edit_text(buffer[:MAX_MSG_LEN] + f"\n\n▌ _{elapsed}s_")
                         last_edit = time.monotonic()
                     except Exception:
                         pass
 
             now = time.monotonic()
-            if buffer and (now - last_edit) >= edit_interval:
+            if buffer and not first_token and (now - last_edit) >= edit_interval:
                 elapsed = int(now - start_time)
                 try:
                     await status_msg.edit_text(buffer[:MAX_MSG_LEN] + f"\n\n▌ _{elapsed}s_")
@@ -219,17 +228,20 @@ async def _background_claude(
     elapsed_total = time.monotonic() - start_time
     header = f"🤖 @{agent_name}\n\n" if agent_name else ""
 
-    # debug footer: timing + cost
+    # debug footer: timing + cost + model/effort
     debug_footer = ""
     if debug:
         cost = final_usage.get("cost_usd", 0.0)
         in_tok = final_usage.get("input_tokens", 0)
         out_tok = final_usage.get("output_tokens", 0)
         tool_summary = " · ".join(f"{n}({t:.1f}s)" for n, t in tool_timings) or "없음"
+        model_label = run_cfg.model or "기본"
+        effort_label = run_cfg.effort or "기본"
         debug_footer = (
             f"\n\n---\n⏱ {elapsed_total:.1f}s"
             f" | 💰 ${cost:.4f}"
             f" | 📥{in_tok} 📤{out_tok}"
+            f"\n🤖 {model_label} · ⚡{effort_label}"
             f"\n🔧 {tool_summary}"
         )
 
@@ -272,7 +284,6 @@ async def _background_claude(
     # 세션 저장 + stats 누적
     if new_session_id:
         session_store.save_session(chat_id, new_session_id)
-        # named agent 세션 업데이트
         if agent_name:
             import agents_store
             agents_store.update_agent_session(chat_id, agent_name, new_session_id)
@@ -315,21 +326,14 @@ async def trigger_claude(
     if cfg["auto_resume"]:
         session_id = session_store.get_latest_session_id(chat_id)
 
-    allowed_tools: list[str] | None = (
-        [t.strip() for t in cfg["allowed_tools"].split(",") if t.strip()]
-        if cfg.get("allowed_tools") else None
-    )
+    run_cfg = _build_run_cfg(cfg, prompt, session_id)
     status_msg = await update.message.reply_text("⚡ 작업 시작됨")
     task_manager.start_task(
         chat_id,
         _background_claude(
             bot=context.bot,
             chat_id=chat_id,
-            prompt=prompt,
-            session_id=session_id,
-            system_prompt=cfg["agent_hint"] or None,
-            work_dir=cfg["work_dir"] or None,
-            allowed_tools=allowed_tools,
+            run_cfg=run_cfg,
             status_msg=status_msg,
         ),
     )
@@ -374,9 +378,17 @@ async def handle_agent_message(update: Update, context: ContextTypes.DEFAULT_TYP
         file_lines = "\n".join(f"[첨부파일: {p}]" for p in pending_files)
         prompt = f"{file_lines}\n\n{prompt}"
 
-    allowed_tools: list[str] | None = (
+    agent_tools: list[str] | None = (
         [t.strip() for t in agent["allowed_tools"].split(",") if t.strip()]
         if agent["allowed_tools"] else None
+    )
+
+    run_cfg = _build_run_cfg(
+        cfg,
+        prompt,
+        session_id=agent["session_id"] or None,
+        system_prompt=agent["system_prompt"] or None,
+        allowed_tools=agent_tools,
     )
 
     status_msg = await update.message.reply_text(f"🤖 @{agent_name} 실행 중...")
@@ -385,11 +397,7 @@ async def handle_agent_message(update: Update, context: ContextTypes.DEFAULT_TYP
         _background_claude(
             bot=context.bot,
             chat_id=chat_id,
-            prompt=prompt,
-            session_id=agent["session_id"] or None,
-            system_prompt=agent["system_prompt"] or None,
-            work_dir=cfg["work_dir"] or None,
-            allowed_tools=allowed_tools,
+            run_cfg=run_cfg,
             status_msg=status_msg,
             agent_name=agent_name,
         ),
