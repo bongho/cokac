@@ -125,8 +125,19 @@ def _build_bot() -> commands.Bot:
             len(bot.guilds),
         )
         try:
-            synced = await bot.tree.sync()
-            logger.info("Synced %d slash command(s).", len(synced))
+            if bot.guilds:
+                guild = bot.guilds[0]
+                bot.tree.copy_global_to(guild=guild)
+                synced = await bot.tree.sync(guild=guild)
+                logger.info(
+                    "Synced %d slash command(s) to guild '%s' (%s).",
+                    len(synced),
+                    guild.name,
+                    guild.id,
+                )
+            else:
+                synced = await bot.tree.sync()
+                logger.info("Synced %d global slash command(s).", len(synced))
         except Exception as exc:
             logger.warning("Slash sync failed: %s", exc)
 
