@@ -8,8 +8,10 @@
 
   <key>ProgramArguments</key>
   <array>
-    <string>{HOME}/.cokac/.venv/bin/python3</string>
-    <string>{HOME}/.cokac/bot.py</string>
+    <string>{SOPS}</string>
+    <string>exec-env</string>
+    <string>{HOME}/.cokac/cokac.enc.env</string>
+    <string>{HOME}/.cokac/.venv/bin/python3 {HOME}/.cokac/bot.py</string>
   </array>
 
   <key>WorkingDirectory</key>
@@ -19,6 +21,8 @@
   <dict>
     <key>PATH</key>
     <string>{HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin</string>
+    <key>SOPS_AGE_KEY_FILE</key>
+    <string>{HOME}/.config/sops/age/keys.txt</string>
   </dict>
 
   <key>RunAtLoad</key>
